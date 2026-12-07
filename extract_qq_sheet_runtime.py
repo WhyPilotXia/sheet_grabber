@@ -4,7 +4,7 @@
 这个程序是做什么的
 ====================
 
-这个脚本用于把“公开可访问的腾讯文档在线表格工作簿”导出为本地 Excel 文件。
+这个脚本用于把“公开可访问或登录后可访问的腾讯文档在线表格工作簿”导出为本地 Excel 文件。
 
 它当前适合处理的目标大致是：
 - URL 形如 `https://docs.qq.com/sheet/...`
@@ -124,11 +124,17 @@ from __future__ import annotations
 # 用于生成 manifest 输出。
 import json
 
+# 用于登录检测和条件等待。
+import time
+
 # 用于生成默认导出目录名中的时间戳。
 from datetime import datetime
 
 # dataclass 让数据结构更清晰，适合保存 sheet / cell / merge 等对象。
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+# 图片二进制通过内存流交给 openpyxl，不需要落临时文件。
+from io import BytesIO
 
 # Path 用于跨平台处理路径，比手写字符串路径更稳。
 from pathlib import Path
@@ -142,6 +148,9 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 # Workbook 是 openpyxl 的工作簿对象。
 from openpyxl import Workbook
 
+# ExcelImage 用于把下载到的图片嵌入 worksheet。
+from openpyxl.drawing.image import Image as ExcelImage
+
 # 这些类用于把浏览器里的基础样式映射到 Excel。
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
@@ -149,7 +158,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 # Playwright 是浏览器驱动核心。
-from playwright.sync_api import Playwright, sync_playwright
+from playwright.sync_api import Error, Playwright, sync_playwright
 
 
 # 这个 dataclass 用来保存一个合并区域。
@@ -166,6 +175,19 @@ class MergeRange:
     end_col: int
 
 
+# 这个 dataclass 用来保存一个单元格内嵌图片。
+@dataclass
+class CellImage:
+    # 图片 URL
+    url: str
+    # 页面中显示的宽度（像素）
+    width: int
+    # 页面中显示的高度（像素）
+    height: int
+    # 导出时下载到的图片二进制
+    data: bytes | None = None
+
+
 # 这个 dataclass 用来保存一个已经从浏览器运行时抽取出来的单元格。
 @dataclass
 class RenderedCell:
@@ -179,6 +201,8 @@ class RenderedCell:
     url: str | None
     # 原始样式对象，来自浏览器运行时 `cell.getStyle().getOptions()`
     style: dict[str, Any] | None
+    # 单元格内嵌图片
+    images: list[CellImage] = field(default_factory=list)
 
 
 # 这个 dataclass 表示一整张已经渲染出来的 sheet。
@@ -323,6 +347,27 @@ SNAPSHOT_SCRIPT = r"""
           ? cell.getStyle().getOptions()
           : null;
 
+      // 企业微信文档把内嵌图片放在 extendedValue 中，格式为 [url, width, height]。
+      const images = [];
+      const extendedValue = cell.getExtendedValue ? cell.getExtendedValue() : null;
+      if (extendedValue) {
+        try {
+          const parsed = typeof extendedValue === "string" ? JSON.parse(extendedValue) : extendedValue;
+          const items = Array.isArray(parsed) && Array.isArray(parsed[0]) ? parsed : [parsed];
+          for (const item of items) {
+            if (Array.isArray(item) && typeof item[0] === "string") {
+              images.push({
+                url: item[0],
+                width: Number(item[1]) || 0,
+                height: Number(item[2]) || 0
+              });
+            }
+          }
+        } catch (e) {
+          // 非图片扩展值忽略。
+        }
+      }
+
       // 读取合并区域引用。
       const merge = cell.getMergeReference ? cell.getMergeReference() : null;
 
@@ -355,8 +400,8 @@ SNAPSHOT_SCRIPT = r"""
         }
       }
 
-      // 如果这个单元格没有值、没有链接、也不是 merge 左上角，就没必要导出。
-      if (!value && !url && !isTopLeftMerge) continue;
+      // 如果这个单元格没有值、没有链接、没有图片，也不是 merge 左上角，就没必要导出。
+      if (!value && !url && images.length === 0 && !isTopLeftMerge) continue;
 
       // 把需要的字段塞进返回数组。
       cells.push({
@@ -364,7 +409,8 @@ SNAPSHOT_SCRIPT = r"""
         col,
         value,
         url,
-        style
+        style,
+        images
       });
     }
   }
@@ -705,6 +751,20 @@ def _apply_rendered_sheet(worksheet: Any, sheet: RenderedSheet) -> None:
         # 应用对齐。
         cell.alignment = _map_alignment(cell_data.style)
 
+        # 把内嵌图片写到当前单元格。
+        for image_data in cell_data.images:
+            if not image_data.data:
+                continue
+            image = ExcelImage(BytesIO(image_data.data))
+            if image_data.width:
+                image.width = image_data.width
+            if image_data.height:
+                image.height = image_data.height
+            worksheet.add_image(
+                image,
+                f"{get_column_letter(cell_data.col + 1)}{cell_data.row + 1}",
+            )
+
     # 再处理 merge，避免写值时和 merge 冲突。
     for merge in sheet.merges:
         worksheet.merge_cells(
@@ -760,10 +820,82 @@ def export_runtime_workbook(
     return path
 
 
-# 用默认 Playwright Chromium 启动浏览器。
-def _launch_browser(playwright: Playwright):
-    # 不再手动指定 Google Chrome 路径，直接走 Playwright 安装好的 Chromium。
-    return playwright.chromium.launch(headless=True)
+# 腾讯文档登录态保存在项目内，并由 .gitignore 阻止上传。
+QQ_PROFILE_DIR = Path(__file__).resolve().parent / ".doc-grabber" / "profiles" / "qq"
+QQ_DOC_HOSTS = ("docs.qq.com", "doc.weixin.qq.com")
+
+
+def _is_qq_doc_host(host: str) -> bool:
+    return any(host == domain or host.endswith(f".{domain}") for domain in QQ_DOC_HOSTS)
+
+# 只有 workbook 和 sheet 清单都就绪后，才认为文档已经可用。
+WORKBOOK_READY_SCRIPT = r"""
+() => {
+  const wb = window.SpreadsheetApp && window.SpreadsheetApp.workbook;
+  const wm = wb && wb.worksheetManager;
+  return !!wm && Array.isArray(wm.sheetList) && wm.sheetList.length > 0;
+}
+"""
+
+
+# 使用持久化 Context，让用户手动登录后可以跨运行复用会话。
+def _launch_context(playwright: Playwright):
+    QQ_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    return playwright.chromium.launch_persistent_context(
+        user_data_dir=str(QQ_PROFILE_DIR),
+        headless=False,
+    )
+
+
+# 跳转到非腾讯文档域名时，通常意味着需要登录或完成验证。
+def _is_login_page(page: Any) -> bool:
+    host = urlsplit(page.url).hostname or ""
+    return not _is_qq_doc_host(host)
+
+
+# 页面导航时执行上下文会短暂不可用，此时按“尚未就绪”处理。
+def _workbook_ready(page: Any) -> bool:
+    try:
+        return bool(page.evaluate(WORKBOOK_READY_SCRIPT))
+    except Error:
+        return False
+
+
+# 先等文档运行时；如果跳转登录页或短时间内未就绪，就交给用户处理。
+def _wait_for_document_or_login(page: Any, timeout_seconds: int = 20) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if _workbook_ready(page):
+            return True
+        if _is_login_page(page):
+            return False
+        page.wait_for_timeout(1000)
+
+    return _workbook_ready(page)
+
+
+# 登录跳转后持续等待 workbook，不依赖某一个页面执行上下文。
+def _wait_for_workbook(page: Any, timeout_seconds: int = 300) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if page.is_closed():
+            raise RuntimeError("浏览器窗口已关闭，导出中止。")
+        if _workbook_ready(page):
+            return
+        page.wait_for_timeout(1000)
+
+    raise TimeoutError("等待腾讯文档加载超时，请确认文档可访问且登录已完成。")
+
+
+# 打开文档，并在需要时等待用户在弹出的浏览器中完成登录。
+def open_document(page: Any, url: str) -> None:
+    print(f"\n正在打开: {url}")
+    page.goto(url, wait_until="domcontentloaded", timeout=120000)
+
+    if not _wait_for_document_or_login(page):
+        print("如果页面要求登录，请在浏览器窗口中完成腾讯文档登录；正在等待文档加载...")
+        _wait_for_workbook(page)
+        print("检测到文档已加载，继续...")
 
 
 # 从页面里执行 manifest 脚本。
@@ -772,33 +904,8 @@ def _collect_manifest(page: Any) -> list[dict[str, Any]]:
 
 
 # 打开页面并读取 workbook manifest。
-# 注意：
-# - 这里只拿原始 manifest
-# - 是否过滤隐藏 sheet，由上层决定
-# 这样做可以保持函数职责单一：它只负责“取 manifest”，不负责业务决策。
-def fetch_runtime_manifest(url: str) -> list[dict[str, Any]]:
-    # 进入 Playwright 上下文。
-    with sync_playwright() as p:
-        # 启动默认 Playwright Chromium。
-        browser = _launch_browser(p)
-
-        # 创建页面。
-        page = browser.new_page(viewport={"width": 1600, "height": 900})
-
-        # 打开腾讯文档页面。
-        page.goto(url, wait_until="domcontentloaded", timeout=120000)
-
-        # 稍等运行时初始化。
-        page.wait_for_timeout(15000)
-
-        # 收集 manifest。
-        manifest = _collect_manifest(page)
-
-        # 关闭浏览器。
-        browser.close()
-
-    # 返回 sheet 清单。
-    return manifest
+def fetch_runtime_manifest(page: Any) -> list[dict[str, Any]]:
+    return _collect_manifest(page)
 
 
 # 从当前激活页提取完整快照。
@@ -833,10 +940,32 @@ def _collect_active_sheet_snapshot(
             row_heights={int(k): float(v) for k, v in data["row_heights"].items()},
             col_widths={int(k): float(v) for k, v in data["col_widths"].items()},
             merges=[MergeRange(**merge) for merge in data["merges"]],
-            cells=[RenderedCell(**cell) for cell in data["cells"]],
+            cells=[
+                RenderedCell(
+                    **{
+                        **cell,
+                        "images": [CellImage(**image) for image in cell.get("images", [])],
+                    }
+                )
+                for cell in data["cells"]
+            ],
         )
 
     raise RuntimeError(last_error)
+
+
+# 图片 CDN 会校验 Referer/Origin，必须使用当前文档页面上下文下载。
+def _download_image(page: Any, image: CellImage) -> None:
+    parts = urlsplit(page.url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    response = page.context.request.get(
+        image.url,
+        headers={"Referer": f"{origin}/", "Origin": origin},
+        timeout=60000,
+    )
+    if response.status != 200:
+        raise RuntimeError(f"图片下载失败（HTTP {response.status}）：{image.url}")
+    image.data = response.body()
 
 
 # 提取指定的运行时 sheet。
@@ -846,6 +975,7 @@ def _collect_active_sheet_snapshot(
 # - 等待该 tab 成为 activeSheet 且初始化完成
 # - 把页面运行时中的数据转成 Python 里的 RenderedSheet
 def extract_runtime_sheets(
+    page: Any,
     url: str,
     *,
     sheet_items: list[dict[str, Any]] | None = None,
@@ -856,7 +986,7 @@ def extract_runtime_sheets(
         selected = list(sheet_items)
     else:
         # 否则先获取 manifest，再只保留可见 sheet。
-        manifest = filter_selectable_sheet_items(fetch_runtime_manifest(url))
+        manifest = filter_selectable_sheet_items(fetch_runtime_manifest(page))
 
         # 如果没指定名字，就全部导出当前可见 sheet。
         if sheet_names is None:
@@ -873,43 +1003,24 @@ def extract_runtime_sheets(
     # 用来保存最终的 RenderedSheet 列表。
     rendered_sheets: list[RenderedSheet] = []
 
-    # 进入 Playwright 上下文。
-    # 这里每次导出都重新启动一次浏览器上下文，优点是状态清晰、稳定。
-    with sync_playwright() as p:
-        # 启动默认 Playwright Chromium。
-        browser = _launch_browser(p)
+    # 复用同一个页面，确保登录态不会在 sheet 切换时丢失。
+    for item in selected:
+        tab_url = _replace_tab_param(url, item["id"])
+        open_document(page, tab_url)
 
-        # 逐个 sheet 打开对应 tab 页面。
-        for item in selected:
-            # 创建页面。
-            page = browser.new_page(viewport={"width": 1600, "height": 900})
+        # 等待目标 tab 成为 activeSheet 且初始化完成。
+        page.wait_for_function(
+            READY_SHEET_SCRIPT,
+            arg=item["id"],
+            timeout=120000,
+        )
 
-            # 把当前 URL 切换到对应的 tab。
-            tab_url = _replace_tab_param(url, item["id"])
+        snapshot = _collect_active_sheet_snapshot(page)
+        for cell in snapshot.cells:
+            for image in cell.images:
+                _download_image(page, image)
+        rendered_sheets.append(snapshot)
 
-            # 打开该 tab。
-            page.goto(tab_url, wait_until="domcontentloaded", timeout=120000)
-
-            # 等待目标 tab 成为 activeSheet 且初始化完成。
-            page.wait_for_function(
-                READY_SHEET_SCRIPT,
-                arg=item["id"],
-                timeout=120000,
-            )
-
-            # 再额外等一小会，降低时序问题。
-            page.wait_for_timeout(5000)
-
-            # 抽取当前激活 sheet 快照。
-            rendered_sheets.append(_collect_active_sheet_snapshot(page))
-
-            # 关闭当前页面。
-            page.close()
-
-        # 所有页面处理完后关闭浏览器。
-        browser.close()
-
-    # 返回所有抽取结果。
     return rendered_sheets
 
 
@@ -923,6 +1034,7 @@ def write_manifest(sheets: list[RenderedSheet], outdir: Path) -> None:
             "row_count": sheet.row_count,
             "col_count": sheet.col_count,
             "cell_count": len(sheet.cells),
+            "image_count": sum(len(cell.images) for cell in sheet.cells),
             "merge_count": len(sheet.merges),
         }
         for sheet in sheets
@@ -939,7 +1051,7 @@ def write_manifest(sheets: list[RenderedSheet], outdir: Path) -> None:
 # 这是纯交互模式的第一步。
 # 这里只做“足够粗”的合法性检查：
 # - 不能为空
-# - host 里要有 docs.qq.com
+# - host 必须是 docs.qq.com 或 doc.weixin.qq.com
 # 更细的可访问性错误由真正打开页面时再报。
 def prompt_url() -> str:
     while True:
@@ -953,7 +1065,11 @@ def prompt_url() -> str:
 
         # 粗略检查是否像一个腾讯文档 URL。
         parts = urlsplit(raw)
-        if not parts.scheme or not parts.netloc or "docs.qq.com" not in parts.netloc:
+        if (
+            not parts.scheme
+            or not parts.netloc
+            or not _is_qq_doc_host(parts.hostname or "")
+        ):
             print("这看起来不是有效的腾讯文档 URL，请重新输入。")
             continue
 
@@ -1034,34 +1150,46 @@ def main() -> None:
     # 第一步：输入 URL。
     url = prompt_url()
 
-    # 第二步：读取 manifest，并过滤成可见 sheet。
-    manifest = filter_selectable_sheet_items(fetch_runtime_manifest(url))
+    with sync_playwright() as p:
+        context = _launch_context(p)
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.set_viewport_size({"width": 1600, "height": 900})
 
-    # 提取可见 sheet 名称列表，供菜单显示。
-    sheet_names = [item["name"] for item in manifest]
+            # 第二步：打开文档并处理可能的登录。
+            open_document(page, url)
 
-    # 第三步：让用户按编号选择。
-    selected_indexes = prompt_sheet_indexes(sheet_names)
+            # 第三步：读取 manifest，并过滤成可见 sheet。
+            manifest = filter_selectable_sheet_items(fetch_runtime_manifest(page))
 
-    # 把选择结果映射回具体 manifest item。
-    selected_items = [manifest[index] for index in selected_indexes]
+            # 提取可见 sheet 名称列表，供菜单显示。
+            sheet_names = [item["name"] for item in manifest]
 
-    # 第四步：确认输出目录。
-    outdir = prompt_output_dir(base_dir)
+            # 第四步：让用户按编号选择。
+            selected_indexes = prompt_sheet_indexes(sheet_names)
 
-    # 第五步：真实提取所选 sheet。
-    sheets = extract_runtime_sheets(
-        url,
-        sheet_items=selected_items,
-    )
+            # 把选择结果映射回具体 manifest item。
+            selected_items = [manifest[index] for index in selected_indexes]
 
-    # 第六步：导出 workbook。
+            # 第五步：确认输出目录。
+            outdir = prompt_output_dir(base_dir)
+
+            # 第六步：在同一个登录态页面中提取所选 sheet。
+            sheets = extract_runtime_sheets(
+                page,
+                url,
+                sheet_items=selected_items,
+            )
+        finally:
+            context.close()
+
+    # 第七步：导出 workbook。
     workbook_path = export_runtime_workbook(sheets, outdir)
 
-    # 第七步：写 manifest。
+    # 第八步：写 manifest。
     write_manifest(sheets, outdir)
 
-    # 第八步：打印摘要。
+    # 第九步：打印摘要。
     print_export_summary(sheets, outdir, workbook_path)
 
 

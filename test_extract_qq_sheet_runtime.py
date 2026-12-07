@@ -1,10 +1,99 @@
 from pathlib import Path
+import base64
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from openpyxl import load_workbook
 
 import extract_qq_sheet_runtime as runtime_export
+
+
+class RuntimeBrowserFlowTests(unittest.TestCase):
+    def test_is_login_page_recognizes_non_docs_host(self) -> None:
+        class FakePage:
+            def __init__(self, url: str) -> None:
+                self.url = url
+
+        self.assertFalse(runtime_export._is_login_page(FakePage("https://docs.qq.com/sheet/abc")))
+        self.assertFalse(runtime_export._is_login_page(FakePage("https://sheet.docs.qq.com/abc")))
+        self.assertFalse(runtime_export._is_login_page(FakePage("https://doc.weixin.qq.com/sheet/abc")))
+        self.assertTrue(runtime_export._is_login_page(FakePage("https://passport.qq.com/login")))
+
+    def test_prompt_url_accepts_weixin_doc_host(self) -> None:
+        url = "https://doc.weixin.qq.com/sheet/abc?tab=123"
+        with patch("builtins.input", return_value=url):
+            self.assertEqual(runtime_export.prompt_url(), url)
+
+    def test_open_document_waits_for_workbook_after_login_redirect(self) -> None:
+        class FakePage:
+            url = "https://passport.qq.com/login"
+
+            def __init__(self) -> None:
+                self.goto_url = ""
+
+            def goto(self, url: str, **_kwargs) -> None:
+                self.goto_url = url
+
+        page = FakePage()
+        with (
+            patch.object(runtime_export, "_wait_for_document_or_login", return_value=False),
+            patch.object(runtime_export, "_wait_for_workbook") as wait_for_workbook,
+        ):
+            runtime_export.open_document(page, "https://docs.qq.com/sheet/abc")
+
+        self.assertEqual(page.goto_url, "https://docs.qq.com/sheet/abc")
+        wait_for_workbook.assert_called_once_with(page)
+
+    def test_extract_runtime_sheets_reuses_one_page_for_all_tabs(self) -> None:
+        class FakePage:
+            def __init__(self) -> None:
+                self.goto_urls: list[str] = []
+                self.ready_ids: list[str] = []
+
+            def goto(self, url: str, **_kwargs) -> None:
+                self.goto_urls.append(url)
+
+            def wait_for_function(self, _script: str, *, arg: str, timeout: int) -> None:
+                self.ready_ids.append(arg)
+
+        def make_sheet(sheet_id: str) -> runtime_export.RenderedSheet:
+            return runtime_export.RenderedSheet(
+                sheet_id=sheet_id,
+                name=sheet_id.upper(),
+                row_count=0,
+                col_count=0,
+                frozen_rows=0,
+                frozen_cols=0,
+                row_heights={},
+                col_widths={},
+                merges=[],
+                cells=[],
+            )
+
+        page = FakePage()
+        expected_sheets = [make_sheet("a"), make_sheet("b")]
+        sheet_items = [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}]
+
+        with (
+            patch.object(runtime_export, "_wait_for_document_or_login", return_value=True),
+            patch.object(runtime_export, "_collect_active_sheet_snapshot", side_effect=expected_sheets),
+        ):
+            result = runtime_export.extract_runtime_sheets(
+                page,
+                "https://docs.qq.com/sheet/abc?tab=old",
+                sheet_items=sheet_items,
+            )
+
+        self.assertEqual(result, expected_sheets)
+        self.assertEqual(
+            page.goto_urls,
+            [
+                "https://docs.qq.com/sheet/abc?tab=a",
+                "https://docs.qq.com/sheet/abc?tab=b",
+            ],
+        )
+        self.assertEqual(page.ready_ids, ["a", "b"])
 
 
 class RuntimeWorkbookExportTests(unittest.TestCase):
@@ -35,6 +124,13 @@ class RuntimeWorkbookExportTests(unittest.TestCase):
                             "value": "序号",
                             "url": None,
                             "style": None,
+                            "images": [
+                                {
+                                    "url": "https://example.com/photo.jpeg",
+                                    "width": 120,
+                                    "height": 80,
+                                }
+                            ],
                         }
                     ],
                 }
@@ -46,6 +142,8 @@ class RuntimeWorkbookExportTests(unittest.TestCase):
         sheet = runtime_export._collect_active_sheet_snapshot(page, max_attempts=3, retry_ms=123)
 
         self.assertEqual(sheet.sheet_id, "eno0p4")
+        self.assertEqual(sheet.cells[0].images[0].url, "https://example.com/photo.jpeg")
+        self.assertEqual(sheet.cells[0].images[0].width, 120)
         self.assertEqual(page.evaluate_calls, 3)
         self.assertEqual(page.wait_calls, [123, 123])
 
@@ -99,6 +197,45 @@ class RuntimeWorkbookExportTests(unittest.TestCase):
         ]
         filtered = runtime_export.filter_selectable_sheet_items(items)
         self.assertEqual([item["name"] for item in filtered], ["可见1", "可见2"])
+
+    def test_export_runtime_workbook_embeds_cell_images(self) -> None:
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        sheet = runtime_export.RenderedSheet(
+            sheet_id="sheet1",
+            name="图片测试",
+            row_count=1,
+            col_count=1,
+            frozen_rows=0,
+            frozen_cols=0,
+            row_heights={},
+            col_widths={},
+            merges=[],
+            cells=[
+                runtime_export.RenderedCell(
+                    row=0,
+                    col=0,
+                    value="",
+                    url=None,
+                    style=None,
+                    images=[
+                        runtime_export.CellImage(
+                            url="https://example.com/photo.png",
+                            width=20,
+                            height=20,
+                            data=png,
+                        )
+                    ],
+                )
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            outdir = Path(tempdir)
+            workbook_path = runtime_export.export_runtime_workbook([sheet], outdir)
+            workbook = load_workbook(workbook_path)
+            self.assertEqual(len(workbook["图片测试"]._images), 1)
 
     def test_export_runtime_workbook_preserves_basic_excel_structure(self) -> None:
         sheet = runtime_export.RenderedSheet(
