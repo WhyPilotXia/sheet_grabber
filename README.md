@@ -217,3 +217,23 @@ python -m unittest -v
 
 **飞书导出为什么要弹出浏览器？**
 因为飞书多维表格需要登录，必须由你本人在浏览器里手动登录，程序不会、也无法替你保存或绕过登录凭据。
+
+## 项目截图
+
+控制台UI
+
+<img width="1483" height="1153" alt="image" src="https://github.com/user-attachments/assets/7a1a50f1-d9fb-4f23-8247-0f1f4ecfa985" />
+
+导出文件及大小
+
+<img width="824" height="425" alt="image" src="https://github.com/user-attachments/assets/0dead36a-957e-4655-855e-0dec2c741034" />
+
+在线页面
+
+<img width="2485" height="1272" alt="image" src="https://github.com/user-attachments/assets/57d07017-0f9d-428e-a483-c27bce1a8716" />
+
+导出对应本地表格（图片正常）
+
+<img width="2560" height="1381" alt="image" src="https://github.com/user-attachments/assets/67800dc6-35d9-4884-b3b3-fae3e1c2e9b8" />
+
+
